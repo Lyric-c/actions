@@ -1,0 +1,174 @@
+name: Build Redmi AX6000 ImmortalWrt
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: '官方 ImmortalWrt Tag / 版本号（如 v24.10.7、v25.12.2 或 25.12.2）'
+        required: true
+        default: 'v24.10.7'
+        type: string
+      layout:
+        description: '分区布局（你当前设备为 stock，请保持默认 stock）'
+        required: true
+        default: 'stock'
+        type: choice
+        options:
+          - stock
+          - ubootmod
+      extra_packages:
+        description: '额外附加包（空格分隔，可选）'
+        required: false
+        default: ''
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    name: Build Firmware (${{ inputs.tag }} / ${{ inputs.layout }})
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            build-essential \
+            libncurses-dev \
+            zlib1g-dev \
+            gawk \
+            git \
+            gettext \
+            libssl-dev \
+            xsltproc \
+            wget \
+            curl \
+            unzip \
+            python3 \
+            file \
+            zstd \
+            xz-utils \
+            rsync
+
+      - name: Download and verify official ImageBuilder
+        env:
+          RAW_TAG: ${{ inputs.tag }}
+        run: |
+          set -euo pipefail
+          VERSION="${RAW_TAG#v}"
+          BASE_URL="https://downloads.immortalwrt.org/releases/${VERSION}/targets/mediatek/filogic"
+          IB_BASE="immortalwrt-imagebuilder-${VERSION}-mediatek-filogic.Linux-x86_64"
+
+          if curl -fsI "${BASE_URL}/${IB_BASE}.tar.zst" >/dev/null; then
+            IB_FILE="${IB_BASE}.tar.zst"
+          elif curl -fsI "${BASE_URL}/${IB_BASE}.tar.xz" >/dev/null; then
+            IB_FILE="${IB_BASE}.tar.xz"
+          else
+            echo "::error::未在 ${BASE_URL} 找到对应的 ImageBuilder，请检查输入的版本号/Tag 是否正确。"
+            exit 1
+          fi
+
+          echo "Downloading ${BASE_URL}/${IB_FILE}"
+          curl -fsSLO "${BASE_URL}/${IB_FILE}"
+          curl -fsSLO "${BASE_URL}/sha256sums"
+          grep -E " [* ]?${IB_FILE//./\\.}$" sha256sums | sha256sum -c -
+
+          if [[ "${IB_FILE}" == *.tar.zst ]]; then
+            tar --zstd -xf "${IB_FILE}"
+          else
+            tar -Jxf "${IB_FILE}"
+          fi
+
+          IB_DIR="$(find "$(pwd)" -maxdepth 1 -type d -name 'immortalwrt-imagebuilder-*' -print -quit)"
+          if [[ -z "${IB_DIR}" ]]; then
+            echo "::error::解压后未找到 ImageBuilder 目录。"
+            exit 1
+          fi
+
+          echo "VERSION=${VERSION}" >> "${GITHUB_ENV}"
+          echo "IB_DIR=${IB_DIR}" >> "${GITHUB_ENV}"
+
+      - name: Build firmware image
+        env:
+          LAYOUT: ${{ inputs.layout }}
+          EXTRA_PACKAGES: ${{ inputs.extra_packages }}
+        run: |
+          set -euo pipefail
+          PROFILE="xiaomi_redmi-router-ax6000-${LAYOUT}"
+
+          BASE_PACKAGES=(
+            luci
+            luci-i18n-base-zh-cn
+            luci-theme-argon
+            luci-app-argon-config
+            bird2
+            bird2c
+            iptables-nft
+            ip6tables-nft
+          )
+
+          PACKAGES="${BASE_PACKAGES[*]}"
+          if [[ -n "${EXTRA_PACKAGES}" ]]; then
+            PACKAGES="${PACKAGES} ${EXTRA_PACKAGES}"
+          fi
+
+          echo "Target Profile: ${PROFILE}"
+          echo "Packages: ${PACKAGES}"
+
+          cd "${IB_DIR}"
+          INFO_OUTPUT="$(make info)"
+          if ! grep -Fq "${PROFILE}" <<< "${INFO_OUTPUT}"; then
+            echo "::error::当前 ImageBuilder 中未找到 Profile: ${PROFILE}"
+            exit 1
+          fi
+
+          make image PROFILE="${PROFILE}" PACKAGES="${PACKAGES}"
+
+      - name: Collect release artifacts
+        env:
+          LAYOUT: ${{ inputs.layout }}
+        run: |
+          set -euo pipefail
+          OUT_DIR="${GITHUB_WORKSPACE}/release_assets"
+          mkdir -p "${OUT_DIR}"
+
+          BIN_DIR="${IB_DIR}/bin/targets/mediatek/filogic"
+          find "${BIN_DIR}" -maxdepth 1 -type f \
+            \( -name "*redmi-router-ax6000*" -o -name "*.manifest" \) \
+            -exec cp -v {} "${OUT_DIR}/" \;
+
+          if [[ -z "$(ls -A "${OUT_DIR}")" ]]; then
+            echo "::error::未找到编译生成的固件文件。"
+            exit 1
+          fi
+
+          (
+            cd "${OUT_DIR}"
+            sha256sum * > sha256sums.txt
+          )
+
+          BUILD_DATE="$(date -u +%Y%m%d)"
+          echo "RELEASE_TAG=immortalwrt-${VERSION}-${LAYOUT}-${BUILD_DATE}-${GITHUB_RUN_NUMBER}" >> "${GITHUB_ENV}"
+
+      - name: Upload to GitHub Releases
+        env:
+          GH_TOKEN: ${{ github.token }}
+          LAYOUT: ${{ inputs.layout }}
+          EXTRA_PACKAGES: ${{ inputs.extra_packages }}
+        run: |
+          set -euo pipefail
+          gh release create "${RELEASE_TAG}" "${GITHUB_WORKSPACE}"/release_assets/* \
+            --title "ImmortalWrt ${VERSION} - Redmi AX6000 (${LAYOUT})" \
+            --notes "$(cat <<EOF
+          - **官方版本**: \`${VERSION}\`
+          - **目标机型**: \`xiaomi_redmi-router-ax6000-${LAYOUT}\`
+          - **内置插件**: \`luci\`, \`luci-i18n-base-zh-cn\`, \`luci-theme-argon\`, \`luci-app-argon-config\`, \`bird2\`, \`bird2c\`, \`iptables-nft\`, \`ip6tables-nft\`
+          - **额外包**: \`${EXTRA_PACKAGES:-无}\`
+          - **无线 WED**: 保持官方默认（未强制修改）
+          EOF
+          )"
