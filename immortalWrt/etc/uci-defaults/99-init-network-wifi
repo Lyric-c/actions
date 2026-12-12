@@ -1,0 +1,63 @@
+#!/bin/sh
+
+# 若保留配置升级（sysupgrade），跳过重复初始化，避免覆盖用户后续修改
+if [ "$(uci -q get system.@system[0].init_network_wifi_done)" = "1" ]; then
+	exit 0
+fi
+
+# 配置 LAN 网段为 192.168.10.1/24
+uci set network.lan.ipaddr='192.168.10.1'
+uci set network.lan.netmask='255.255.255.0'
+uci commit network
+
+# 确保开启 LAN 口 DHCPv4 服务
+uci set dhcp.lan.interface='lan'
+uci set dhcp.lan.ignore='0'
+uci set dhcp.lan.start='100'
+uci set dhcp.lan.limit='150'
+uci set dhcp.lan.leasetime='12h'
+uci commit dhcp
+
+# 确保无线配置文件已生成后再修改 2.4G / 5G 名称与无密码状态
+if [ ! -s /etc/config/wireless ]; then
+	i=0
+	while [ "$i" -lt 10 ] && [ ! -d /sys/class/ieee80211/phy0 ]; do
+		sleep 1
+		i=$((i + 1))
+	done
+	[ -x /sbin/wifi ] && /sbin/wifi config
+fi
+
+if [ -s /etc/config/wireless ]; then
+	for dev in $(uci show wireless | sed -n 's/^wireless\.\([^.=]*\)=wifi-device$/\1/p'); do
+		uci set wireless."$dev".disabled='0'
+		uci set wireless."$dev".country='CN'
+	done
+
+	for iface in $(uci show wireless | sed -n 's/^wireless\.\([^.=]*\)=wifi-iface$/\1/p'); do
+		dev=$(uci -q get wireless."$iface".device)
+		[ -n "$dev" ] || continue
+		band=$(uci -q get wireless."$dev".band)
+
+		if [ "$band" = "2g" ]; then
+			uci set wireless."$iface".ssid='init'
+		elif [ "$band" = "5g" ]; then
+			uci set wireless."$iface".ssid='init5'
+		else
+			continue
+		fi
+
+		uci set wireless."$iface".disabled='0'
+		uci set wireless."$iface".mode='ap'
+		uci set wireless."$iface".network='lan'
+		uci set wireless."$iface".encryption='none'
+		uci -q delete wireless."$iface".key
+	done
+
+	uci commit wireless
+fi
+
+uci set system.@system[0].init_network_wifi_done='1'
+uci commit system
+
+exit 0
