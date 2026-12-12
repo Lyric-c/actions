@@ -127,7 +127,7 @@ jobs:
             exit 1
           fi
 
-          make image PROFILE="${PROFILE}" PACKAGES="${PACKAGES}"
+          make image PROFILE="${PROFILE}" PACKAGES="${PACKAGES}" FILES="${GITHUB_WORKSPACE}/immortalWrt"
 
       - name: Collect release artifacts
         env:
@@ -169,6 +169,7 @@ jobs:
           - **目标机型**: \`xiaomi_redmi-router-ax6000-${LAYOUT}\`
           - **内置插件**: \`luci\`, \`luci-i18n-base-zh-cn\`, \`luci-theme-argon\`, \`luci-app-argon-config\`, \`bird2\`, \`bird2c\`, \`iptables-nft\`, \`ip6tables-nft\`
           - **额外包**: \`${EXTRA_PACKAGES:-无}\`
+          - **默认初始化**: LAN \`192.168.10.1/24\` (DHCP 开启), 2.4G SSID \`init\` (无密码), 5G SSID \`init5\` (无密码)
           - **无线 WED**: 保持官方默认（未强制修改）
           EOF
           )"
